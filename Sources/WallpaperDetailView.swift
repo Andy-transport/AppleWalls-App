@@ -1,6 +1,7 @@
 import SwiftUI
 import Photos
 import UIKit
+import UniformTypeIdentifiers
 
 struct WallpaperDetailView: View {
     @EnvironmentObject private var store: CatalogStore
@@ -244,24 +245,118 @@ struct WallpaperDetailView: View {
 
     // MARK: - 保存 / 分享
 
-    private func loadPreviewImage() async -> UIImage? {
-        guard let url = wallpaper.bestPreviewURL else { return nil }
+    private enum PreviewLoadError: LocalizedError {
+        case downloadFailed
+        case decodeFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .downloadFailed:
+                return "无法下载预览图，请检查网络后重试。"
+            case .decodeFailed:
+                return "预览图解码失败，无法保存这张图片。"
+            }
+        }
+    }
+
+    private func loadPreviewImage() async -> Result<UIImage, PreviewLoadError> {
+        guard let url = wallpaper.bestPreviewURL else { return .failure(.downloadFailed) }
         var request = URLRequest(url: url, timeoutInterval: 30)
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
-        guard let (data, _) = try? await URLSession.shared.data(for: request) else { return nil }
-        return UIImage(data: data)
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              !data.isEmpty else {
+            return .failure(.downloadFailed)
+        }
+        guard let image = UIImage(data: data), image.cgImage != nil else {
+            // AppleWalls 的预览图主要是 WebP，若系统版本无法解码就明确提示，而不是交给相册后报 3302。
+            return .failure(.decodeFailed)
+        }
+        return .success(image)
+    }
+
+    /// AppleWalls 的压缩预览图几乎都是 WebP，而 iOS 的 Photos 框架不接受 WebP 作为相册资源；
+    /// 直接把 WebP 解码得到的 UIImage 交给 PHPhotoLibrary（creationRequestForAsset(from:)）
+    /// 会以 PHPhotosErrorDomain 3302 失败。这里先把图片重新绘制并编码为相册兼容的
+    /// JPEG（不透明图）或 PNG（带透明通道），再以显式 UTI 写入相册。
+    private func makePhotoResource(from image: UIImage) -> (data: Data, uti: String)? {
+        let pixelWidth = max(1, Int((image.size.width * image.scale).rounded()))
+        let pixelHeight = max(1, Int((image.size.height * image.scale).rounded()))
+        let hasAlpha = imageHasAlpha(image)
+        let size = CGSize(width: pixelWidth, height: pixelHeight)
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = !hasAlpha
+        format.preferredRange = .standard
+
+        let rendered = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            if !hasAlpha {
+                UIColor.white.setFill()
+                context.fill(CGRect(origin: .zero, size: size))
+            }
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+
+        if !hasAlpha, let jpeg = rendered.jpegData(compressionQuality: 0.95), !jpeg.isEmpty {
+            return (jpeg, UTType.jpeg.identifier)
+        }
+        if let png = rendered.pngData(), !png.isEmpty {
+            return (png, UTType.png.identifier)
+        }
+        if let jpeg = rendered.jpegData(compressionQuality: 0.95), !jpeg.isEmpty {
+            return (jpeg, UTType.jpeg.identifier)
+        }
+        return nil
+    }
+
+    private func imageHasAlpha(_ image: UIImage) -> Bool {
+        guard let cgImage = image.cgImage else { return false }
+        switch cgImage.alphaInfo {
+        case .alphaOnly, .first, .last, .premultipliedFirst, .premultipliedLast:
+            return true
+        case .none, .noneSkipFirst, .noneSkipLast:
+            return false
+        @unknown default:
+            return false
+        }
+    }
+
+    private func friendlySaveError(_ error: Error) -> String {
+        let nsError = error as NSError
+        if nsError.domain == PHPhotosErrorDomain {
+            if nsError.code == 3302 {
+                return "系统相册未能接受这张图片（错误 3302），请重试；若仍然失败，请检查系统设置中的相册权限。"
+            }
+            return "保存到相册失败（错误 \(nsError.code)），请稍后重试。"
+        }
+        return "保存到相册失败：\(error.localizedDescription)"
     }
 
     private func savePreviewImage() {
         guard !isSaving else { return }
         isSaving = true
         Task {
-            let image = await loadPreviewImage()
-            guard let image = image else {
+            let image: UIImage
+            switch await loadPreviewImage() {
+            case .success(let loaded):
+                image = loaded
+            case .failure(let error):
                 await MainActor.run {
                     isSaving = false
                     alertTitle = "保存失败"
-                    alertMessage = "无法下载预览图，请检查网络后重试。"
+                    alertMessage = error.errorDescription ?? "无法下载预览图，请检查网络后重试。"
+                    showAlert = true
+                }
+                return
+            }
+
+            guard let resource = makePhotoResource(from: image) else {
+                await MainActor.run {
+                    isSaving = false
+                    alertTitle = "保存失败"
+                    alertMessage = "预览图编码失败，无法保存这张图片。"
                     showAlert = true
                 }
                 return
@@ -280,7 +375,11 @@ struct WallpaperDetailView: View {
 
             do {
                 try await PHPhotoLibrary.shared().performChanges {
-                    _ = PHAssetChangeRequest.creationRequestForAsset(from: image)
+                    let request = PHAssetCreationRequest.forAsset()
+                    let options = PHAssetResourceCreationOptions()
+                    options.uniformTypeIdentifier = resource.uti
+                    options.shouldMoveFile = false
+                    request.addResource(with: .photo, data: resource.data, options: options)
                 }
                 await MainActor.run {
                     isSaving = false
@@ -292,7 +391,7 @@ struct WallpaperDetailView: View {
                 await MainActor.run {
                     isSaving = false
                     alertTitle = "保存失败"
-                    alertMessage = error.localizedDescription
+                    alertMessage = friendlySaveError(error)
                     showAlert = true
                 }
             }
@@ -303,11 +402,11 @@ struct WallpaperDetailView: View {
         guard !isPreparingShare else { return }
         isPreparingShare = true
         Task {
-            let image = await loadPreviewImage()
+            let loaded = await loadPreviewImage()
             await MainActor.run {
                 isPreparingShare = false
                 var items: [Any] = []
-                if let image = image { items.append(image) }
+                if case .success(let image) = loaded { items.append(image) }
                 if let url = downloadURL { items.append(url) }
                 guard !items.isEmpty else {
                     alertTitle = "分享失败"
