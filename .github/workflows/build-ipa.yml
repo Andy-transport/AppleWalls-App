@@ -1,0 +1,96 @@
+name: Build AppleWalls IPA
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: xcode-27
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Validate bundled catalog JSON
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          with open("Resources/catalog.json", encoding="utf-8") as f:
+              data = json.load(f)
+          cats = data["categories"]
+          cols = data["collections"]
+          wps = sum(len(c.get("wallpapers", [])) for c in cols)
+          assert len(cats) >= 10, "categories too few"
+          assert len(cols) >= 100, "collections too few"
+          assert wps >= 1000, "wallpapers too few"
+          assert all(c.get("title") for c in cols), "collection missing title"
+          assert all(w.get("previewURL") for c in cols for w in c["wallpapers"]), "wallpaper missing preview"
+          print(f"catalog OK: categories={len(cats)} collections={len(cols)} wallpapers={wps}")
+          PY
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned IPA
+        run: |
+          set -euo pipefail
+          echo "== Xcode =="
+          xcodebuild -version
+          xcrun -sdk iphoneos --show-sdk-version
+          echo "== Build =="
+          xcodebuild \
+            -project AppleWalls.xcodeproj \
+            -scheme AppleWalls \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+          echo "== Package IPA =="
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
+          echo "APP_PATH=$APP_PATH"
+          test -n "$APP_PATH"
+          rm -rf build/Payload build/AppleWalls-App.ipa
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          cd build
+          zip -r -y AppleWalls-App.ipa Payload
+          ls -lh AppleWalls-App.ipa
+          echo "== Verify IPA contents =="
+          python3 - <<'PY'
+          import plistlib, zipfile
+          z = zipfile.ZipFile("AppleWalls-App.ipa")
+          names = z.namelist()
+          plist_name = next(n for n in names if n.endswith("/Info.plist"))
+          info = plistlib.loads(z.read(plist_name))
+          print("Bundle ID:", info.get("CFBundleIdentifier"))
+          print("Version:", info.get("CFBundleShortVersionString"), info.get("CFBundleVersion"))
+          print("MinimumOSVersion:", info.get("MinimumOSVersion"))
+          print("Photo add usage:", info.get("NSPhotoLibraryAddUsageDescription"))
+          assert info.get("CFBundleIdentifier") == "com.andy.applewallsapp"
+          assert info.get("NSPhotoLibraryAddUsageDescription"), "photo usage description missing"
+          assert any(n.endswith("/catalog.json") for n in names), "catalog.json missing"
+          assert any(n.endswith("/Assets.car") for n in names), "Assets.car missing"
+          assert any("AppIcon" in n for n in names), "AppIcon missing"
+          print("IPA entries:", len(names))
+          PY
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AppleWalls-App-ipa
+          path: build/AppleWalls-App.ipa
+          if-no-files-found: error
